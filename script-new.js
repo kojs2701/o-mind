@@ -1,5 +1,5 @@
 // ============================================================
-// Firebase & Gemini Configuration
+// Firebase Configuration
 // ============================================================
 
 const firebaseConfig = {
@@ -17,6 +17,11 @@ let firebaseInitAttempts = 0;
 const maxInitAttempts = 10;
 const MAX_IMAGE_SIZE_MB = 20;
 const GEMINI_MAX_IMAGE_BYTES = 18 * 1024 * 1024;
+const API_BASE_CANDIDATES = [
+    '',
+    'http://127.0.0.1:5500',
+    'http://localhost:5500'
+];
 
 function showAuthConfigGuide(targetErrorDiv) {
     const message = 'Firebase 인증 설정 오류(auth/configuration-not-found). Firebase Console에서 Authentication > 로그인 방법 > 이메일/비밀번호를 활성화하고, 현재 웹앱의 API Key/Auth Domain이 프로젝트와 일치하는지 확인하세요.';
@@ -63,6 +68,31 @@ function canvasToJpegDataUrl(canvas, quality) {
 
 function wait(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function apiFetch(path, options) {
+    let lastResponse = null;
+    let lastError = null;
+
+    for (const base of API_BASE_CANDIDATES) {
+        const url = base ? `${base}${path}` : path;
+        try {
+            const response = await fetch(url, options);
+            if (response.ok) return response;
+
+            // 잘못된 서버/라우팅으로 인한 실패면 다른 베이스로 재시도
+            if (response.status === 404 || response.status === 405) {
+                lastResponse = response;
+                continue;
+            }
+            return response;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+
+    if (lastResponse) return lastResponse;
+    throw lastError || new Error('API 서버에 연결할 수 없습니다.');
 }
 
 async function prepareImageForGemini(dataUrl) {
@@ -352,7 +382,7 @@ async function handleSignup() {
             errorDiv.classList.add('hidden');
         }
     } catch (error) {
-        console.error('❌ 회원가입 실패:', error);
+        console.error('❌ 회원가입 실패');
         if (errorDiv) {
             if (error.code === 'auth/email-already-in-use') {
                 errorDiv.textContent = '이미 가입된 이메일입니다.';
@@ -409,7 +439,7 @@ async function handleLogin() {
             errorDiv.classList.add('hidden');
         }
     } catch (error) {
-        console.error('❌ 로그인 실패:', error);
+        console.error('❌ 로그인 실패');
         if (errorDiv) {
             if (error.code === 'auth/user-not-found') {
                 errorDiv.textContent = '등록된 사용자가 없습니다.';
@@ -496,7 +526,7 @@ async function loadUserData() {
         else if (currentPage === 'scores') displayScores();
 
     } catch(error) {
-        console.error('❌ 데이터 로드 실패:', error);
+        console.error('❌ 데이터 로드 실패');
     }
 }
 
@@ -687,7 +717,7 @@ function renderScoreVisuals() {
 // Gemini API Calls
 // ============================================================
 
-async function callGeminiAPI(prompt, imageDataUrl = null) {
+async function callGeminiAPI(prompt, imageDataUrl = null, generationConfig = {}) {
     const maxRetries = 3;
     let lastError;
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -705,20 +735,31 @@ async function callGeminiAPI(prompt, imageDataUrl = null) {
             });
         }
 
-        const response = await fetch('/api/gemini-generate', {
+        const response = await apiFetch('/api/gemini-generate', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify({
                 prompt,
-                imageDataUrl
+                imageDataUrl,
+                generationConfig
             })
         });
 
         if (!response.ok) {
-            const err = new Error(`Gemini API 오류: ${response.status}`);
+            let detail = '';
+            try {
+                const errJson = await response.json();
+                detail = errJson?.detail || errJson?.error || '';
+            } catch (e) {
+                detail = '';
+            }
+            const err = new Error(`Gemini API 오류: ${response.status}${detail ? ` - ${detail}` : ''}`);
             err.status = response.status;
+            if (response.status === 405) {
+                err.message = 'Gemini API 오류: 405 - 현재 접속 서버가 /api POST를 처리하지 않습니다. 백엔드를 127.0.0.1:5500에서 실행하세요.';
+            }
             throw err;
         }
 
@@ -726,8 +767,12 @@ async function callGeminiAPI(prompt, imageDataUrl = null) {
         return data.text || '';
         } catch (error) {
             lastError = error;
-            const isRateLimit = error.status === 429 || String(error.message).includes('429');
-            if (isRateLimit && attempt < maxRetries - 1) {
+            const isRetryable =
+                error.status === 429 ||
+                error.status === 503 ||
+                String(error.message).includes('429') ||
+                String(error.message).includes('temporarily unavailable');
+            if (isRetryable && attempt < maxRetries - 1) {
                 const delay = 1200 * Math.pow(2, attempt);
                 console.warn(`⚠️ Gemini 429 발생, ${delay}ms 후 재시도 (${attempt + 1}/${maxRetries})`);
                 await wait(delay);
@@ -741,7 +786,7 @@ async function callGeminiAPI(prompt, imageDataUrl = null) {
 }
 
 async function generateProblemFromBackend(topic, studentLevel) {
-    const response = await fetch('/api/generate-problem', {
+    const response = await apiFetch('/api/generate-problem', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -753,42 +798,13 @@ async function generateProblemFromBackend(topic, studentLevel) {
     });
 
     if (!response.ok) {
+        if (response.status === 405) {
+            throw new Error('문제 생성 API 실패: 405 - 백엔드 POST 라우트가 없는 서버에 연결됨');
+        }
         throw new Error(`문제 생성 API 실패: ${response.status}`);
     }
     const data = await response.json();
     return data.problem || null;
-}
-
-function createLocalRelatedProblem(topic, subject) {
-    return {
-        title: `${subject} 관련 유형 연습문제`,
-        problemText: `${topic || '최근 오답 주제'}와(과) 유사한 개념을 점검하는 문제입니다. 가장 적절한 설명을 고르세요.`,
-        options: [
-            '핵심 개념을 먼저 정리하고 풀이 순서를 세운다.',
-            '정답만 외우고 개념은 생략한다.',
-            '문제를 읽지 않고 계산부터 시작한다.',
-            '오답 원인을 확인하지 않고 새 문제만 푼다.',
-            '검산 없이 바로 제출한다.'
-        ],
-        correctAnswerIndex: 0,
-        explanation: '관련 유형 문제는 오답 원인-개념-적용 순서로 접근하면 정답률이 높아집니다.',
-        subject: subject || '수학',
-        difficulty: '중',
-        solved: false,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp()
-    };
-}
-
-function buildLocalLearningPlanText() {
-    const avg = scores.length > 0
-        ? (scores.reduce((a, b) => a + Number(b.percentage || 0), 0) / scores.length).toFixed(1)
-        : '미정';
-    return [
-        `약점 부분: 최근 오답 주제를 중심으로 핵심 개념 3개를 재정리하세요. (현재 평균 ${avg}%)`,
-        '복습 일정: 오늘, 1일 후, 3일 후, 7일 후 순서로 단계별 복습을 진행하세요.',
-        '학습 방법: 개념 요약 10분 -> 유사문제 3개 풀이 -> 오답 원인 한 줄 정리.',
-        '목표 점수: 다음 평가에서 현재 평균 대비 +10점 향상을 목표로 설정하세요.'
-    ].join('\n');
 }
 
 function renderLearningVisuals() {
@@ -839,21 +855,29 @@ function renderLearningVisuals() {
         ctx.fillText(String(value), 14, padTop + (graphH * idx) / 5 + 4);
     });
 
+    const points = schedule.map((item, idx) => ({
+        x: padLeft + (graphW * idx) / (schedule.length - 1),
+        y: padTop + ((100 - item.retention) / 100) * graphH
+    }));
+
     ctx.strokeStyle = '#10b981';
     ctx.lineWidth = 3;
     ctx.beginPath();
-    schedule.forEach((item, idx) => {
-        const x = padLeft + (graphW * idx) / (schedule.length - 1);
-        const y = padTop + ((100 - item.retention) / 100) * graphH;
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-    });
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length - 1; i += 1) {
+        const xc = (points[i].x + points[i + 1].x) / 2;
+        const yc = (points[i].y + points[i + 1].y) / 2;
+        ctx.quadraticCurveTo(points[i].x, points[i].y, xc, yc);
+    }
+    const last = points[points.length - 1];
+    const prev = points[points.length - 2];
+    ctx.quadraticCurveTo(prev.x, prev.y, last.x, last.y);
     ctx.stroke();
 
     ctx.fillStyle = '#6366f1';
     schedule.forEach((item, idx) => {
-        const x = padLeft + (graphW * idx) / (schedule.length - 1);
-        const y = padTop + ((100 - item.retention) / 100) * graphH;
+        const x = points[idx].x;
+        const y = points[idx].y;
         ctx.beginPath();
         ctx.arc(x, y, 4, 0, Math.PI * 2);
         ctx.fill();
@@ -1017,30 +1041,41 @@ async function submitProblem() {
         
         // Gemini로 오답 분석하기
         const analysisPrompt = `
-다음 문제와 답변을 분석해주세요:
-
-문제: ${problemText}
-학생의 답: ${userAnswer}
-정답: ${correctAnswer}
-학생 수준: ${level}
-
-다음을 분석해주세요:
-1. 학생의 오답 원인
-2. 개념 설명
-3. 해결 방법
-4. 유사 문제 풀이 팁
-
-500자 이내로 답해주세요.`;
+역할: 한국어 학습 코치
+입력:
+- 과목: ${subject}
+- 수준: ${level}
+- 문제: ${problemText || '이미지 문제'}
+- 학생답: ${userAnswer || '없음'}
+- 정답: ${correctAnswer || '미입력'}
+출력 규칙:
+- 아래 4줄만 출력(마크다운/코드블록 금지)
+오답 원인: ...
+개념 설명: ...
+해결 방법: ...
+유사 문제 팁: ...`;
 
         const imageForGemini = uploadedImageData ? await prepareImageForGemini(uploadedImageData) : null;
-        let rawAnalysis;
-        try {
-            rawAnalysis = await callGeminiAPI(analysisPrompt, imageForGemini?.dataUrl || null);
-        } catch (analysisError) {
-            console.warn('⚠️ AI 분석 API 실패, 로컬 분석으로 대체:', analysisError.message);
-            rawAnalysis = '오답 원인: 핵심 개념 적용 과정에서 실수가 발생했습니다.\n개념 설명: 문제의 조건을 먼저 정리한 뒤 공식을 적용하세요.\n해결 방법: 풀이 단계를 1) 조건 정리 2) 계산 3) 검산 순으로 진행하세요.\n유사 문제 팁: 같은 유형 문제 3개를 연속으로 풀며 패턴을 익히세요.';
-        }
+        const rawAnalysis = await callGeminiAPI(
+            analysisPrompt,
+            imageForGemini?.dataUrl || null,
+            { maxOutputTokens: 240, temperature: 0.3 }
+        );
         const analysis = normalizeAnalysisText(rawAnalysis);
+
+        // 해설은 문제 생성/저장 실패와 분리하여 먼저 표시
+        const resultDiv = document.getElementById('submitResult');
+        if (resultDiv) {
+            resultDiv.classList.remove('hidden');
+            resultDiv.innerHTML = `
+                <div style="background: #d4edda; border: 1px solid #c3e6cb; padding: 15px; border-radius: 5px; color: #155724;">
+                    <h4>✅ 분석 완료!</h4>
+                    <p><strong>AI 분석:</strong></p>
+                    <p style="white-space: pre-wrap;">${analysis || '분석 결과가 비어 있습니다.'}</p>
+                    ${imageForGemini?.partial ? `<p style="margin-top: 10px; color: #0c5460; background: #d1ecf1; padding: 8px; border-radius: 6px;">ℹ️ 이미지가 Gemini 최대 용량을 초과하여 일부 영역만 전송했습니다.</p>` : ''}
+                </div>
+            `;
+        }
 
         // 비슷한 문제 생성 (선택)
         let generatedProblem = null;
@@ -1062,29 +1097,18 @@ async function submitProblem() {
                     createdAt: firebase.firestore.FieldValue.serverTimestamp()
                 };
             } catch (backendError) {
-                console.warn('⚠️ 백엔드 문제 생성 실패, 직접 생성으로 폴백:', backendError.message);
+                console.warn('⚠️ 백엔드 문제 생성 실패, 직접 생성으로 폴백');
 
                 try {
                     const problemPrompt = `
-너는 한국어 ${subject} 문제 출제기다.
-아래 조건을 만족하는 "관련 유형" 객관식 문제 1개를 생성하라.
+역할: ${subject} 문제 출제기
+주제: ${description || problemText || '기본 개념'}
+수준: ${level}
+관련 유형 객관식 1문항을 JSON 1개로만 출력.
+필수 키: question, options(5개), correctIndex(0~4), explanation
+코드블록/설명문 금지.`;
 
-[입력]
-- 핵심 주제: ${description || problemText || '기본 개념'}
-- 학습 수준: ${level}
-
-[출력 규칙]
-1) 출력은 JSON 객체 하나만 반환한다. (코드블록/설명문 금지)
-2) 키는 반드시 다음 4개만 사용한다:
-   - "question": string
-   - "options": string[5]
-   - "correctIndex": number (0~4)
-   - "explanation": string
-3) question은 한 문장 이상, options는 서로 다른 선택지 5개, explanation은 2~3문장으로 작성한다.
-4) 정답은 options[correctIndex]와 논리적으로 일치해야 한다.
-`;
-
-                    const problemJson = await callGeminiAPI(problemPrompt);
+                    const problemJson = await callGeminiAPI(problemPrompt, null, { maxOutputTokens: 180, temperature: 0.5 });
                     const parsed = extractJsonObject(problemJson);
                     if (!parsed) {
                         problemGenerationWarning = '유사 문제 자동 생성은 실패했지만, 오답 분석 결과는 정상 저장되었습니다.';
@@ -1102,53 +1126,53 @@ async function submitProblem() {
                         };
                     }
                 } catch (fallbackError) {
-                    console.warn('⚠️ 직접 생성 폴백도 실패:', fallbackError.message);
-                    generatedProblem = createLocalRelatedProblem(description || problemText || subject, subject);
-                    problemGenerationWarning = 'AI 유사 문제 생성이 실패하여 관련 유형 기본 문제로 대체했습니다.';
+                    console.warn('⚠️ 직접 생성 폴백도 실패');
+                    generatedProblem = null;
+                    problemGenerationWarning = 'AI 유사 문제 생성에 실패했습니다. 잠시 후 다시 시도해주세요.';
                 }
             }
         }
 
-        await db.collection('users').doc(currentUserId).collection('wrongAnswers').add({
-            subject,
-            question: problemText || description || '이미지 문제',
-            problemText: problemText || '',
-            description,
-            userAnswer,
-            correctAnswer,
-            analysis,
-            image: uploadedImageData || null,
-            createdAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
+        try {
+            await db.collection('users').doc(currentUserId).collection('wrongAnswers').add({
+                subject,
+                question: problemText || description || '이미지 문제',
+                problemText: problemText || '',
+                description,
+                userAnswer,
+                correctAnswer,
+                analysis,
+                image: uploadedImageData || null,
+                createdAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+        } catch (saveErr) {
+            console.warn('⚠️ wrongAnswers 저장 실패');
+        }
 
-        await db.collection('users').doc(currentUserId).collection('submittedProblems').add({
-            subject,
-            studentLevel: level,
-            question: problemText || description || '이미지 문제',
-            userAnswer,
-            correctAnswer,
-            analysis,
-            hasGeneratedProblem: !!generatedProblem,
-            createdAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
+        try {
+            await db.collection('users').doc(currentUserId).collection('submittedProblems').add({
+                subject,
+                studentLevel: level,
+                question: problemText || description || '이미지 문제',
+                userAnswer,
+                correctAnswer,
+                analysis,
+                hasGeneratedProblem: !!generatedProblem,
+                createdAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+        } catch (saveErr) {
+            console.warn('⚠️ submittedProblems 저장 실패');
+        }
 
         if (generatedProblem) {
             await db.collection('users').doc(currentUserId).collection('problems').add(generatedProblem);
         }
 
-        // 저장
-        const resultDiv = document.getElementById('submitResult');
-        if (resultDiv) {
-            resultDiv.classList.remove('hidden');
-            resultDiv.innerHTML = `
-                <div style="background: #d4edda; border: 1px solid #c3e6cb; padding: 15px; border-radius: 5px; color: #155724;">
-                    <h4>✅ 분석 완료!</h4>
-                    <p><strong>AI 분석:</strong></p>
-                    <p style="white-space: pre-wrap;">${analysis || '분석 결과가 비어 있습니다.'}</p>
-                    ${problemGenerationWarning ? `<p style="margin-top: 10px; color: #856404; background: #fff3cd; padding: 8px; border-radius: 6px;">⚠️ ${problemGenerationWarning}</p>` : ''}
-                    ${imageForGemini?.partial ? `<p style="margin-top: 10px; color: #0c5460; background: #d1ecf1; padding: 8px; border-radius: 6px;">ℹ️ 이미지가 Gemini 최대 용량을 초과하여 일부 영역만 전송했습니다.</p>` : ''}
-                </div>
-            `;
+        if (resultDiv && problemGenerationWarning) {
+            resultDiv.innerHTML = resultDiv.innerHTML.replace(
+                '</div>',
+                `<p style="margin-top: 10px; color: #856404; background: #fff3cd; padding: 8px; border-radius: 6px;">⚠️ ${problemGenerationWarning}</p></div>`
+            );
         }
 
         console.log('✅ 문제 분석 완료');
@@ -1163,7 +1187,7 @@ async function submitProblem() {
         }
 
     } catch(error) {
-        console.error('❌ 문제 분석 실패:', error);
+        console.error('❌ 문제 분석 실패');
         const resultDiv = document.getElementById('submitResult');
         if (resultDiv) {
             resultDiv.classList.remove('hidden');
@@ -1251,7 +1275,7 @@ async function addScore() {
         console.log('✅ 점수 기록 완료');
 
     } catch(error) {
-        console.error('❌ 점수 기록 실패:', error);
+        console.error('❌ 점수 기록 실패');
     }
 }
 
@@ -1264,7 +1288,7 @@ async function deleteScore(scoreId) {
         await loadUserData();
         alert('점수 기록이 삭제되었습니다.');
     } catch (error) {
-        console.error('❌ 점수 삭제 실패:', error);
+        console.error('❌ 점수 삭제 실패');
         alert('점수 삭제 실패: ' + error.message);
     }
 }
@@ -1283,26 +1307,20 @@ async function generateLearningPlan(options = {}) {
         console.log('📅 학습 계획 생성 중...');
         
         const prompt = `
-사용자의 오답 현황:
-- 틀린 문제 수: ${wrongAnswers.length}개
-- 푼 문제 수: ${problems.length}개
-- 평균 성적: ${scores.length > 0 ? (scores.reduce((a, b) => a + Number(b.percentage || 0), 0) / scores.length).toFixed(1) : '미정'}%
+역할: 학습 플래너
+입력:
+- 오답수=${wrongAnswers.length}
+- 문제수=${problems.length}
+- 평균=${scores.length > 0 ? (scores.reduce((a, b) => a + Number(b.percentage || 0), 0) / scores.length).toFixed(1) : '미정'}
+출력규칙:
+1) 아래 4줄만 출력
+2) 각 줄은 실행 가능한 행동/수치 포함
+약점 부분: 핵심개념3개, 우선순위
+복습 일정: 오늘/1일/3일/7일 계획
+학습 방법: 1회 학습 루틴(시간,문항수)
+목표 점수: 다음 시험 목표와 달성조건`;
 
-망각 곡선 기반 학습 계획을 만들어주세요:
-1. 약점 부분 (3개)
-2. 복습 일정 (4개)
-3. 학습 방법 (3개)
-4. 목표 점수
-
-간결하게 답해주세요.`;
-
-        let plan;
-        try {
-            plan = sanitizeAiText(await callGeminiAPI(prompt));
-        } catch (planError) {
-            console.warn('⚠️ 학습 계획 AI 호출 실패, 로컬 계획으로 대체:', planError.message);
-            plan = buildLocalLearningPlanText();
-        }
+        const plan = sanitizeAiText(await callGeminiAPI(prompt, null, { maxOutputTokens: 160, temperature: 0.3 }));
         const lines = plan.split('\n').map((line) => line.trim()).filter(Boolean);
         
         document.getElementById('weakPoints').innerHTML = `<p>${lines[0] || '약점 분석 결과가 없습니다.'}</p>`;
@@ -1325,7 +1343,7 @@ async function generateLearningPlan(options = {}) {
         console.log('✅ 학습 계획 생성 완료');
 
     } catch(error) {
-        console.error('❌ 학습 계획 생성 실패:', error);
+        console.error('❌ 학습 계획 생성 실패');
     } finally {
         if (!options.silent) {
             setButtonLoading(planBtn, false, '⏳ 학습 계획 생성 중...', originalText);
